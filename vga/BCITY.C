@@ -94,6 +94,14 @@
  * 10 seconds is 60 * 180 / 100 = 108 player updates. */
 #define AI_TICKS_PER_SECOND (60 * GAME_LOGIC_PERCENT / 100)
 #define AI_STALL_TICKS (AI_TICKS_PER_SECOND * 10)
+/* A round that runs half a minute without a clear starts losing its brick
+ * walls from the top: one 8-pixel field row per second, until all 26 rows
+ * have been swept.  A hell round starts after 15 seconds instead.  At 108
+ * logic ticks per second the normal sweep starts at 3240 ticks and ends 26
+ * seconds later; the counter stops there, well inside a signed 16-bit int. */
+#define BRICK_WIPE_TICKS      (30 * AI_TICKS_PER_SECOND)
+#define BRICK_WIPE_HELL_TICKS (15 * AI_TICKS_PER_SECOND)
+#define BRICK_WIPE_ROWS  26
 #define AI_WANDER_TICKS (AI_TICKS_PER_SECOND * 10)
 #define ICE_MOMENTUM_MAX 24
 #define ICE_MOMENTUM_GAIN 2
@@ -272,6 +280,8 @@ static int shovel_enemy;      /* hell: the enemy ripped the base ring out */
 static int p_frozen_t;        /* hell: an enemy grabbed the clock */
 static int base_alive;
 static int base_wait;        /* base explosion still playing; defer ending */
+static int stage_ticks;      /* logic ticks since the round began */
+static int wipe_row;         /* next field row the brick sweep will clear */
 static int paused, quit, two_player, p2_active;
 static int demo_mode;
 static unsigned long title_idle_start;
@@ -401,6 +411,16 @@ static void set_tile(int tx, int ty, unsigned char v)
 {
     nametab[(ty + 2) * 32 + (tx + 2)] = v;
     bg_tile(tx + 2, ty + 2);
+}
+
+/* Clear every brick in one 8-pixel field row.  Steel, water, snow and
+ * trees keep their original rules; the sweep runs from the top down. */
+static void wipe_brick_row(int ty)
+{
+    int tx;
+    for (tx = 0; tx < 26; ++tx)
+        if (brick_mask(tile_at(tx, ty)))
+            set_tile(tx, ty, 0x00);
 }
 
 /* Snow is based on the tile under the tank's center.  Water remains a hard
@@ -2461,7 +2481,7 @@ static void hit_enemy(int idx)
  */
 static void try_spawn(void)
 {
-    int t, slot = -1, pos, px, py, i;
+    int t, slot = -1, pos, px, py, i, k;
 
     if (spawn_left <= 0) return;
     /* Below ten frames per second hold the battlefield to a single live
@@ -2472,13 +2492,24 @@ static void try_spawn(void)
     if (spawn_timer > 0) { --spawn_timer; return; }
 
     for (t = 0; t < 4; ++t) if (comp_left[t] > 0) break;
-    if (t > 3) return;
+    if (t > 3) {
+        /* The wave composition is used up, so nothing can be sent out any
+         * more.  A counter left over from an extra tank would keep the
+         * stage from ever ending: drop it. */
+        spawn_left = 0;
+        return;
+    }
 
-    pos = spawned % 3;
-    px = (pos == 0) ? 16 : (pos == 1) ? 112 : 208;
-    py = 16;
-    if (tank_wall(px << 2, py << 2) ||
-        enemy_block_tanks(px << 2, py << 2, -2, -1)) {
+    /* The three corners rotate.  A corner that is walled in or occupied is
+     * skipped instead of stalling the whole wave. */
+    for (k = 0; k < 3; ++k) {
+        pos = (spawned + k) % 3;
+        px = (pos == 0) ? 16 : (pos == 1) ? 112 : 208;
+        py = 16;
+        if (!tank_wall(px << 2, py << 2) &&
+            !enemy_block_tanks(px << 2, py << 2, -2, -1)) break;
+    }
+    if (k > 2) {
         spawn_timer = 10;
         return;
     }
@@ -2649,6 +2680,9 @@ static void item_pickup_enemy(int idx)
     }
     case 5:                           /* tank: one more enemy in the wave */
         ++spawn_left;
+        /* The extra tank needs a composition slot as well, otherwise the
+         * wave can never be sent out completely and the stage never ends. */
+        ++comp_left[0];
         break;
     }
 }
@@ -2921,6 +2955,8 @@ static void load_stage(int n)
     spawn_left = 20;
     spawned = 0;
     spawn_timer = 30;
+    stage_ticks = 0;          /* the brick sweep starts with the round */
+    wipe_row = 0;
     base_alive = 1;
     paused = 0;
 
@@ -3478,9 +3514,9 @@ static void sound_handle_key(void)
     snd_fx_backend_toggle();
 }
 
-/* A 5x7 label font for the side panel.  Only the characters used by the
- * audio output label are defined; bit 4 is the leftmost pixel. */
-static const unsigned char fx_font[9][7] = {
+/* A 5x7 label font for the side panel: the output characters plus the digits
+ * of the brick-sweep countdown.  Bit 4 is the leftmost pixel. */
+static const unsigned char fx_font[19][7] = {
     {0x1E,0x11,0x11,0x1E,0x10,0x10,0x10}, /* F */
     {0x11,0x11,0x0A,0x04,0x0A,0x11,0x11}, /* X */
     {0x0E,0x11,0x11,0x11,0x11,0x11,0x0E}, /* O */
@@ -3489,7 +3525,17 @@ static const unsigned char fx_font[9][7] = {
     {0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E}, /* S */
     {0x11,0x12,0x14,0x18,0x14,0x12,0x11}, /* K */
     {0x11,0x11,0x11,0x1F,0x11,0x11,0x11}, /* H */
-    {0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F}  /* E */
+    {0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F}, /* E */
+    {0x0E,0x11,0x11,0x11,0x11,0x11,0x0E}, /* 0 */
+    {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E}, /* 1 */
+    {0x0E,0x11,0x01,0x02,0x04,0x08,0x1F}, /* 2 */
+    {0x1F,0x02,0x04,0x02,0x01,0x11,0x0E}, /* 3 */
+    {0x02,0x06,0x0A,0x12,0x1F,0x02,0x02}, /* 4 */
+    {0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E}, /* 5 */
+    {0x06,0x08,0x10,0x1E,0x11,0x11,0x0E}, /* 6 */
+    {0x1F,0x01,0x02,0x04,0x08,0x08,0x08}, /* 7 */
+    {0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E}, /* 8 */
+    {0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C}  /* 9 */
 };
 #define FXC_F 0
 #define FXC_X 1
@@ -3500,6 +3546,7 @@ static const unsigned char fx_font[9][7] = {
 #define FXC_K 6
 #define FXC_H 7
 #define FXC_E 8
+#define FXC_0 9
 
 static void fx_label_text(int x, int y, const unsigned char *chars, int n)
 {
@@ -3523,6 +3570,7 @@ static void fx_label_draw(void)
     static const unsigned char lab_hell[4] = { FXC_H, FXC_E, FXC_L, FXC_L };
     static const unsigned char lab_opl[3] = { FXC_O, FXC_P, FXC_L };
     static const unsigned char lab_spk[3] = { FXC_S, FXC_P, FXC_K };
+    int row, col;
 
     if (hell_mode) fx_label_text(FX_LABEL_X, FX_LABEL_Y, lab_hell, 4);
     else fx_label_text(FX_LABEL_X, FX_LABEL_Y, lab_fx, 2);
@@ -3530,6 +3578,25 @@ static void fx_label_draw(void)
         fx_label_text(FX_LABEL_X, FX_LABEL_Y + 9, lab_spk, 3);
     else
         fx_label_text(FX_LABEL_X, FX_LABEL_Y + 9, lab_opl, 3);
+
+    /* The brick-sweep countdown sits one line below the output label: 30
+     * seconds normally and 15 in a hell round.  The area is cleared first so
+     * it disappears on the title and credits. */
+    for (row = 0; row < 8; ++row)
+        for (col = 0; col < 26; ++col)
+            vid_status_pixel(FX_LABEL_X + col, FX_LABEL_Y + 18 + row, NC_SIDE);
+    if (state == ST_PLAY) {
+        unsigned char digits[2];
+        int start = hell_mode ? BRICK_WIPE_HELL_TICKS : BRICK_WIPE_TICKS;
+        int max = hell_mode ? 15 : 30;
+        int sec = (start - stage_ticks + AI_TICKS_PER_SECOND - 1)
+                  / AI_TICKS_PER_SECOND;
+        if (sec < 0) sec = 0;
+        if (sec > max) sec = max;
+        digits[0] = (unsigned char)(FXC_0 + sec / 10);
+        digits[1] = (unsigned char)(FXC_0 + sec % 10);
+        fx_label_text(FX_LABEL_X, FX_LABEL_Y + 18, digits, 2);
+    }
 }
 
 /* ---- per-state update ---- */
@@ -3571,6 +3638,22 @@ static void update_play(void)
         update_effects();
         if (!fx_busy()) finish_base_lost();
         return;
+    }
+
+    /* A round that drags on loses its brick walls from the top: after half a
+     * minute (15 seconds in a hell round) one field row falls every second,
+     * so the tanks can reach each other instead of the stage stalling. */
+    {
+        int start = hell_mode ? BRICK_WIPE_HELL_TICKS : BRICK_WIPE_TICKS;
+        if (stage_ticks < start + BRICK_WIPE_ROWS * AI_TICKS_PER_SECOND)
+            ++stage_ticks;
+        if (stage_ticks >= start && wipe_row < BRICK_WIPE_ROWS) {
+            int due = (stage_ticks - start) / AI_TICKS_PER_SECOND;
+            while (wipe_row <= due && wipe_row < BRICK_WIPE_ROWS) {
+                wipe_brick_row(wipe_row);
+                ++wipe_row;
+            }
+        }
     }
 
     player_update(0);
@@ -4040,6 +4123,18 @@ static void test_frame(const char *name)
     test_capture(name);
 }
 
+/* Lit pixels of the 5x7 text line starting at y in the label column. */
+static int count_label_pixels(int y)
+{
+    int i, j, n = 0;
+    for (i = 0; i < 7; ++i)
+        for (j = 0; j < 14; ++j)
+            if (fb[(unsigned long)(y + i) * SCR_W + FX_LABEL_X + j] ==
+                FX_LABEL_COLOR)
+                ++n;
+    return n;
+}
+
 /* Dump the raw palette codes of the frame buffer.  The VGA DAC cannot be
  * read back reliably, so comparing colour numbers is the only exact way to
  * verify the rendering against the reference. */
@@ -4294,6 +4389,32 @@ int main(void)
         if (snd_test_fx_backend() != start_backend) snd_fx_backend_toggle();
         fprintf(log, "fx key switch=%d label px=%d ok=%d\n",
                 key_ok, pixels, key_ok && label_ok);
+    }
+
+    /* The brick-sweep countdown sits below the output label during play (the
+     * demo included): 30 seconds normally and 15 in a hell round. */
+    {
+        int play_px, zero_px, hell_px, hidden_px;
+        state = ST_PLAY; demo_mode = 1; hell_mode = 0;
+        stage_ticks = 0;
+        fx_label_draw();
+        play_px = count_label_pixels(FX_LABEL_Y + 18);
+        stage_ticks = BRICK_WIPE_TICKS;
+        fx_label_draw();
+        zero_px = count_label_pixels(FX_LABEL_Y + 18);
+        hell_mode = 1;
+        stage_ticks = 0;
+        fx_label_draw();
+        hell_px = count_label_pixels(FX_LABEL_Y + 18);
+        hell_mode = 0;
+        state = ST_TITLE; demo_mode = 0;
+        stage_ticks = 0;
+        fx_label_draw();
+        hidden_px = count_label_pixels(FX_LABEL_Y + 18);
+        fprintf(log, "countdown play=%d zero=%d hell=%d hidden=%d ok=%d\n",
+                play_px, zero_px, hell_px, hidden_px,
+                play_px > 0 && zero_px > 0 && hell_px > 0 &&
+                hell_px != play_px && hidden_px == 0);
     }
 
     /* The NES noise channel is played on OPL channel 0, the same channel
@@ -5873,6 +5994,55 @@ int main(void)
                 steel_ok, stage_load_ok, restored_ok, item_ok);
     }
 
+    /* An enemy that grabs the "tank" item adds a tank to the wave.  That
+     * tank has to exist in the composition as well: a counter nothing can
+     * ever send out keeps the stage from ending, which used to freeze the
+     * demo with an empty battlefield. */
+    {
+        int wave_ok, drain_ok, guard_ok, sum, k, e2;
+
+        load_stage(5);                 /* every fifth stage is a hell stage */
+        demo_mode = 1; two_player = 0; p2_active = 0;
+        state = ST_PLAY; paused = 0;
+        memset(en, 0, sizeof(en));
+        memset(ebul, 0, sizeof(ebul));
+        memset(booms, 0, sizeof(booms));
+        memset(pops, 0, sizeof(pops));
+        item.used = 1; item.type = 5; item.x = 32; item.y = 32;
+        en[0].used = 1; en[0].star = 0; en[0].hp = 1; en[0].power = 0;
+        en[0].x = 32 << 2; en[0].y = 32 << 2;
+        hell_mode = 1;
+        item_update();                 /* the enemy picks the item up */
+        hell_mode = 0;
+        sum = 0;
+        for (k = 0; k < 4; ++k) sum += comp_left[k];
+        wave_ok = spawn_left == 21 && sum == 21;
+
+        /* Send the whole wave out, destroying every tank at once: the
+         * stage must still be able to end. */
+        memset(en, 0, sizeof(en));
+        for (k = 0; k < 200 && spawn_left > 0; ++k) {
+            spawn_timer = 0;
+            try_spawn();
+            for (e2 = 0; e2 < 4; ++e2) if (en[e2].used) kill_enemy(e2, 0);
+            memset(en, 0, sizeof(en));
+        }
+        drain_ok = spawn_left == 0;
+
+        /* A counter that nothing can spawn has to be dropped. */
+        for (k = 0; k < 4; ++k) comp_left[k] = 0;
+        spawn_left = 3;
+        spawn_timer = 0;
+        try_spawn();
+        guard_ok = spawn_left == 0;
+
+        fprintf(log, "wave extra tank=%d drain=%d guard=%d ok=%d\n",
+                wave_ok, drain_ok, guard_ok,
+                wave_ok && drain_ok && guard_ok);
+        item_ok = item_ok && wave_ok && drain_ok && guard_ok;
+        demo_mode = 0;            /* the following cases run a normal game */
+    }
+
     /* A 4x4 bullet only hits when its actual box overlaps the tank. */
     load_stage(1);
     memset(en, 0, sizeof(en));
@@ -6105,6 +6275,96 @@ int main(void)
     state_t = 1; kb_update(); update();
     if (state != ST_TITLE) flow_ok = 0;
     fprintf(log, "35 stages and state flow=%d\n", flow_ok);
+
+    /* A minute into a round the top brick row falls, then one row a second
+     * from the top down; steel keeps standing. */
+    {
+        int tx, ty, r2, r3, r4, r2b, r3b, r4b;
+        int steel_b, steel_a, bricks_a, wipe_ok, hell_ok;
+        load_stage(1);
+        demo_mode = 0; two_player = 0; p2_active = 0;
+        state = ST_PLAY; paused = 0;
+        memset(en, 0, sizeof(en));
+        memset(pbul, 0, sizeof(pbul));
+        memset(ebul, 0, sizeof(ebul));
+        memset(booms, 0, sizeof(booms));
+        memset(pops, 0, sizeof(pops));
+        base_wait = 0;
+        players[0].used = 1; players[0].respawn = 0; players[0].star = 0;
+
+        r2 = r3 = r4 = 0;
+        steel_b = 0;
+        for (ty = 0; ty < 26; ++ty)
+            for (tx = 0; tx < 26; ++tx) {
+                unsigned char v = tile_at(tx, ty);
+                if (brick_mask(v)) {
+                    if (ty == 2) ++r2;
+                    if (ty == 3) ++r3;
+                    if (ty == 4) ++r4;
+                }
+                if (v == 0x10) ++steel_b;
+            }
+        r2b = r2; r3b = r3; r4b = r4;
+        wipe_ok = r2b > 0 && r3b > 0 && r4b > 0;
+
+        /* 60 s: the sweep starts.  Stage 1 rows 0 and 1 have no bricks, so
+         * the state is observed on rows 2..4. */
+        stage_ticks = BRICK_WIPE_TICKS - 1;
+        wipe_row = 0;
+        update_play();
+        /* 62 s: rows 0..2 are cleared, row 3 still stands. */
+        stage_ticks = BRICK_WIPE_TICKS + 2 * AI_TICKS_PER_SECOND;
+        update_play();
+        r2 = r3 = 0;
+        for (tx = 0; tx < 26; ++tx) {
+            if (brick_mask(tile_at(tx, 2))) ++r2;
+            if (brick_mask(tile_at(tx, 3))) ++r3;
+        }
+        wipe_ok = wipe_ok && r2 == 0 && r3 == r3b;
+
+        /* 63 s: row 3 goes too, row 4 still stands. */
+        stage_ticks = BRICK_WIPE_TICKS + 3 * AI_TICKS_PER_SECOND;
+        update_play();
+        r3 = r4 = 0;
+        for (tx = 0; tx < 26; ++tx) {
+            if (brick_mask(tile_at(tx, 3))) ++r3;
+            if (brick_mask(tile_at(tx, 4))) ++r4;
+        }
+        wipe_ok = wipe_ok && r3 == 0 && r4 == r4b;
+
+        /* 26 s later the whole field is swept and steel is untouched. */
+        stage_ticks = BRICK_WIPE_TICKS + BRICK_WIPE_ROWS * AI_TICKS_PER_SECOND;
+        update_play();
+        bricks_a = steel_a = 0;
+        for (ty = 0; ty < 26; ++ty)
+            for (tx = 0; tx < 26; ++tx) {
+                unsigned char v = tile_at(tx, ty);
+                if (brick_mask(v)) ++bricks_a;
+                if (v == 0x10) ++steel_a;
+            }
+        wipe_ok = wipe_ok && bricks_a == 0 && steel_a == steel_b;
+
+        /* A hell round starts the sweep after 15 seconds instead of 30. */
+        load_stage(1);
+        hell_mode = 1;
+        wipe_row = 0;
+        stage_ticks = BRICK_WIPE_HELL_TICKS - 1;
+        update_play();
+        stage_ticks = BRICK_WIPE_HELL_TICKS + 2 * AI_TICKS_PER_SECOND;
+        update_play();
+        r2 = r3 = 0;
+        for (tx = 0; tx < 26; ++tx) {
+            if (brick_mask(tile_at(tx, 2))) ++r2;
+            if (brick_mask(tile_at(tx, 3))) ++r3;
+        }
+        hell_ok = r2 == 0 && r3 == r3b;
+        hell_mode = 0;
+        wipe_ok = wipe_ok && hell_ok;
+
+        fprintf(log, "brick sweep row2=%d row3=%d left=%d steel=%d hell=%d ok=%d\n",
+                r2b, r3b, bricks_a, steel_a, hell_ok, wipe_ok);
+        flow_ok = flow_ok && wipe_ok;
+    }
 
     /* Moving to the next stage keeps the remaining tanks and the collected
      * firepower; only a new game from the menu starts over. */
