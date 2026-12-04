@@ -1,7 +1,25 @@
-/* BC.H - Battle City (Chinese NES hack) DOS port - shared declarations
+/* BC.H - shared declarations, NES constants and the hardware limits
  *
- * Target: 8088/8086 and NEC v30, MS-DOS 6.22, real mode,
- * Mode 13h (320x200x8), OPL2/OPL3 at 0x388.
+ * ===========================================================================
+ * The numbers in here are the original ones, and they are the reason the
+ * code looks the way it does
+ * ===========================================================================
+ *  - The NES playfield is 26x26 tiles of 8 px = 208 px inside a 256x240
+ *    screen; the score bar sits in nametable rows 0-1.  PF_X/PF_Y/PF_W
+ *    place the field in our VGA view and BC_CROP_VIEW selects the 256x200
+ *    crop that the DOS screen shows.
+ *  - The PPU allows 64 sprites per frame.  Every sprite list in this
+ *    program is bounded by that number.
+ *  - The tile codes are the ROM's: 0x00 empty, 0x01..0x0F brick, 0x10 and
+ *    0x11 steel, 0x12 water, 0x21 snow, 0x24/0x22 the editor's water and
+ *    snow.  brick_mask() and steel_tile() classify them.
+ *  - The audio ports are the OPL2's 0x388/0x389; the video port is the
+ *    VGA DAC at 0x3C8/0x3C9 and the frame buffer is the 320x200 mode 13h
+ *    memory at 0xA0000.
+ *  - The key codes are PC set-1 scancodes, which is what INT 9 delivers.
+ *  - Turbo C 3.0 is used in the large model: far pointers, 64 KiB per
+ *    segment, 16 bit int.  See the header of BCITY.C for the full list of
+ *    toolchain limits.
  */
 #ifndef BC_H
 #define BC_H

@@ -1,4 +1,30 @@
-/* VIDEO.C - VESA VBE 320x240x8 framebuffer, NES palette, BG tiles, sprites */
+/* VIDEO.C - Mode 13h frame buffer, NES palette, background tiles, sprites (English ROM)
+ *
+ * ===========================================================================
+ * Hardware and toolchain limits that shape this file
+ * ===========================================================================
+ *  - Mode 13h is a linear 320x200x8 frame buffer at 0xA0000 (segment 0xA000,
+ *    offset 0).  One byte is one palette index, so the NES colour codes
+ *    are stored verbatim and the DAC (0x3C8 for the index, 0x3C9 for the
+ *    RGB triple) is loaded with the NES palette table.
+ *  - A segment addresses only 64 KiB, and the frame buffer plus the
+ *    background copy do not fit into one, so the background lives in its
+ *    own DOS block and the blitter copies it with a hand written REP
+ *    MOVSW.  Turbo C's movedata() and _fmemcpy() are broken in this
+ *    install, and a copy must never run across a 64 KiB segment border,
+ *    so rows are copied with an explicit segment:offset pair.
+ *  - BC_CROP_VIEW shows the 256x200 crop of the original 256x240 NES
+ *    screen; the score bar of the original (nametable rows 0-1) is drawn
+ *    into the side panels instead.
+ *  - The PPU has 64 sprite slots per frame; add_spr() drops what does not
+ *    fit instead of corrupting the list.
+ *  - The VGA mode has to be restored when the program exits, and the DAC
+ *    writes must go to 0x3C8 (writing the index to 0x3C7 reads the DAC
+ *    back and leaves a wrong colour behind).
+ *  - The NES builds its compact terrain tiles into CHR-RAM at stage
+ *    startup; a separate stage bank keeps the title and select artwork
+ *    untouched while a stage is loaded.
+ */
 #include "bc.h"
 
 unsigned char huge *fb = NULL;
@@ -504,6 +530,14 @@ void vid_copy_bg(void)
     dirty_n = 0;
 }
 
+/* ---------------------------------------------------------------------------
+ * The blitter
+ * ---------------------------------------------------------------------------
+ * Everything that reaches the screen goes through here.  The background is
+ * copied segment by segment with our own REP MOVSW because Turbo C's
+ * movedata() and _fmemcpy() are broken in this install, and a copy must
+ * never cross the 64 KiB segment border.
+ */
 void vid_blit(void)
 {
     if (mode13h) {

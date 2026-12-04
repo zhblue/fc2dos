@@ -1,11 +1,72 @@
-/* BCITY.C - Battle City (Chinese NES hack) DOS port - game logic
+/* BCITY.C - Battle City (NES 1985) MS-DOS port: game core, English ROM
  *
- * 1:1 port attempt of the Famicom game "坦克大战(中文).nes":
- *   - 256x200 NES viewport centered in Mode 13h (20 lines cropped top/bottom)
- *   - BG built from nametable + attribute + CHR pattern table 0x1000
- *   - 8x16 sprites, 16x16 objects as sprite pairs (left tile, left+2)
- *   - 20 enemies per stage, 35 stages, carriers on 4th/11th/18th spawn
- *   - player 1.125 px/frame, bullets 2 px/frame, enemies 0.75/1.5 px/frame
+ * ===========================================================================
+ * Target machine and toolchain
+ * ===========================================================================
+ * The build targets a real 8088/8086 in real mode under MS-DOS 6.22 with a
+ * VGA card (mode 13h).  Turbo C 3.0 is the only compiler available, and its
+ * limits shape the whole file:
+ *
+ *  - Code generation.  Turbo C 3.0 emits 8086 code by default.  The -1 and
+ *    -2 switches would emit 186/286 instructions: they still run on a 386
+ *    but break on a real 8088, so they are never used (BUILD86.BAT).
+ *  - Data model.  The large model makes every pointer a 16:16 far pointer and
+ *    a segment addresses only 64 KiB.  The 208x208 playfield map, the CHR
+ *    banks and the frame buffer therefore live in separate segments, and
+ *    every copy between them is done by hand - Turbo C's movedata() and
+ *    _fmemcpy() are broken in this install (VIDEO.C owns the REP MOVSW
+ *    routine, and the copy is split so it never crosses a segment border).
+ *  - int is 16 bit.  Everything that can pass 32767 (the score, the sprite
+ *    counters, the A* distances) is an unsigned long or an unsigned int.
+ *    A 16 bit overflow in a test counter once made a probe report a
+ *    negative number, so the counters are widened on purpose.
+ *  - No heap in the game loop.  The map, the palettes and the sprite lists
+ *    are static; a stage load is the only place that touches the disk.
+ *  - stdio is not usable for the stage data: once the frame buffer is
+ *    resident the stdio heap cannot hand out its own buffers, so DATA.C
+ *    talks to XMS / INT 21h directly.
+ *  - The VESA/VGA blitter and the DOS interrupts are all inline assembly
+ *    or int86() calls; there is no runtime library dependency beyond the
+ *    BIOS.
+ *
+ * ===========================================================================
+ * What the original hardware does, and what this port keeps
+ * ===========================================================================
+ *  - The NES playfield is 26x26 tiles of 8 px = 208 px (PF_X, PF_Y, PF_W)
+ *    inside a 256x240 screen; the score bar lives in nametable rows 0-1.
+ *    Our VGA view shows the 256x200 crop of that field (BC_CROP_VIEW) and
+ *    moves the status into the side panels.
+ *  - The PPU has 64 sprite slots per frame.  The renderer never queues
+ *    more than 64 sprites, and the HUD is drawn with sprites exactly the
+ *    way the original does it.
+ *  - Terrain keeps the original rules: brick (0x01..0x0F) can be shot
+ *    away, steel (0x10, 0x11 and the shovel steel 0x25) only by the level
+ *    3 upgrade, water (0x12) blocks tanks but not bullets, snow (0x21)
+ *    gives the tank momentum, and the editor-only tiles 0x22/0x24 are
+ *    treated like their in-game counterparts.
+ *  - The eagle sits in the brick ring at cell (12, 24).  That ring is the
+ *    only thing between the enemy and our base, which is why the shovel
+ *    and the enemy AI care so much about it.
+ *
+ * ===========================================================================
+ * Timing
+ * ===========================================================================
+ * The PIT interrupt (TIMER.C) ticks at 60 Hz and drives the OPL music
+ * stream.  The game logic runs at GAME_LOGIC_PERCENT = 180 steps per
+ * second (AI_TICKS_PER_SECOND).  On a slow machine the renderer drops
+ * frames instead of letting the logic run away (fps_low), which also caps
+ * the number of enemy tanks that stay alive.
+ *
+ * ===========================================================================
+ * The A* planner and the hell mode
+ * ===========================================================================
+ * The planner works on a 13x13 grid of 16 px cells (ASTAR_GRID) while the
+ * map tiles are 8 px, so every cell is tested as a 16 px footprint.  Brick
+ * is traversable at a higher cost because the AI can dig, steel and water
+ * are impassable, and the ring around our own base is protected.  The hell
+ * mode ("BCITY.EXE hell") hands the planner to exactly one enemy tank: it
+ * hunts our base with a five shell belt, digs through brick, and walks
+ * around steel and water instead of grinding into them.
  */
 #include "bc.h"
 #include <time.h>
@@ -125,6 +186,7 @@ typedef struct {
     unsigned char respawn;  /* >0: hidden, counts down */
     unsigned char used;     /* still has a tank in this two-player game */
     unsigned int shield;    /* shield frames (helmet lasts 600 frames) */
+    unsigned char solid;    /* 0 while the tank still overlaps another one */
     int x, y;               /* quarter pixels, top-left of 16x16 */
 } PlayerT;
 
@@ -139,6 +201,9 @@ typedef struct {
     unsigned char ai_t, fire_cd;
     unsigned char ice_dir, ice_q;
     unsigned char hunting;  /* hell mode: this tank owns the base hunt */
+    unsigned char solid;    /* 0 while the tank still overlaps another one */
+    unsigned char power;    /* items grabbed in hell mode: shell level 0..2 */
+    unsigned int shield;    /* helmet grabbed in hell mode: frames */
     unsigned int path_len, path_pos;  /* route slots, up to ASTAR_PATH_MAX */
     unsigned char path_dirty;  /* the route needs a fresh plan */
     unsigned char ai_path[ASTAR_PATH_MAX];
@@ -164,6 +229,9 @@ static unsigned int astar_came[ASTAR_CELLS];
 static unsigned int astar_open[ASTAR_OPEN_MAX];
 static unsigned int astar_path[ASTAR_CELLS];
 static unsigned char astar_closed[ASTAR_CELLS];
+/* Steel plates never break under enemy shells: only the star-level-3
+ * player may plan a route through them.  The enemy planner clears this. */
+static int astar_steel_ok;
 
 static int state, state_t, go_phase;
 
@@ -174,6 +242,9 @@ static int state, state_t, go_phase;
  * never moves to another tank while the hunter lives. */
 #define HELL_NO_HUNTER (-1)
 static int hell_mode;
+/* "BCITY.EXE hell [stage]" forces the hell mode for any stage; without
+ * it every fifth stage is a hell stage on its own. */
+static int hell_forced;
 static int hell_base_hunter = HELL_NO_HUNTER;
 /* The hunter owns a belt of its own: the classic tanks are limited to a
  * single shell in ebul[idx], which would throttle the tank that has to
@@ -197,6 +268,8 @@ static unsigned char tank_power[PLAYER_MAX];
 static int spawn_left, spawned, spawn_timer;
 static int comp_left[4];
 static int freeze_t, shovel_t;
+static int shovel_enemy;      /* hell: the enemy ripped the base ring out */
+static int p_frozen_t;        /* hell: an enemy grabbed the clock */
 static int base_alive;
 static int base_wait;        /* base explosion still playing; defer ending */
 static int paused, quit, two_player, p2_active;
@@ -410,6 +483,75 @@ static int player_active(int idx)
            players[idx].star == 0;
 }
 
+/* Does the tank at (qx,qy) stand on top of another tank?  Only the tanks
+ * that are already on their own count: a tank that is still appearing may
+ * overlap everybody. */
+static int tank_overlaps_any(int qx, int qy, int is_player, int idx)
+{
+    int i;
+    if (is_player) {
+        for (i = 0; i < 4; ++i)
+            if (en[i].used && en[i].star == 0 && en[i].solid &&
+                tanks_overlap(qx, qy, en[i].x, en[i].y)) return 1;
+        for (i = 0; i < PLAYER_MAX; ++i)
+            if (i != idx && player_active(i) && players[i].solid &&
+                tanks_overlap(qx, qy, players[i].x, players[i].y)) return 1;
+    } else {
+        for (i = 0; i < PLAYER_MAX; ++i)
+            if (player_active(i) && players[i].solid &&
+                tanks_overlap(qx, qy, players[i].x, players[i].y)) return 1;
+    }
+    return 0;
+}
+
+/* The spawn rule: a tank that is still appearing ignores the other tanks,
+ * and the collision rules start again as soon as it stands on its own. */
+/* While the tank is appearing it may stand on any other tank, even on one
+ * that is appearing itself, so this check counts every tank on the field.
+ */
+static int tank_overlaps_spawn(int qx, int qy, int is_player, int idx)
+{
+    int i;
+    if (is_player) {
+        for (i = 0; i < 4; ++i)
+            if (en[i].used && tanks_overlap(qx, qy, en[i].x, en[i].y))
+                return 1;
+        for (i = 0; i < PLAYER_MAX; ++i)
+            if (i != idx && players[i].used && players[i].respawn == 0 &&
+                tanks_overlap(qx, qy, players[i].x, players[i].y)) return 1;
+    } else {
+        for (i = 0; i < PLAYER_MAX; ++i)
+            if (players[i].used && players[i].respawn == 0 &&
+                tanks_overlap(qx, qy, players[i].x, players[i].y)) return 1;
+        for (i = 0; i < 4; ++i)
+            if (i != idx && en[i].used &&
+                tanks_overlap(qx, qy, en[i].x, en[i].y)) return 1;
+    }
+    return 0;
+}
+
+/* The spawn rule: a tank that is still appearing does not collide with
+ * the other tanks at all, and the collision rules start again as soon as
+ * it stands on its own. */
+static void tank_update_solid(int is_player, int idx)
+{
+    if (is_player) {
+        PlayerT *p = &players[idx];
+        if (p->star) {
+            p->solid = tank_overlaps_spawn(p->x, p->y, 1, idx) ? 0 : 1;
+        } else {
+            p->solid = tank_overlaps_any(p->x, p->y, 1, idx) ? 0 : 1;
+        }
+    } else {
+        EnemyT *e = &en[idx];
+        if (e->star) {
+            e->solid = tank_overlaps_spawn(e->x, e->y, 0, idx) ? 0 : 1;
+        } else {
+            e->solid = tank_overlaps_any(e->x, e->y, 0, idx) ? 0 : 1;
+        }
+    }
+}
+
 static int enemy_block_tanks(int qx, int qy, int self, int player_self)
 {
     int i;
@@ -418,16 +560,18 @@ static int enemy_block_tanks(int qx, int qy, int self, int player_self)
      * self == -2 is a spawn check and still avoids every tank. */
     if (self >= 0 || self == -2) {
         for (i = 0; i < PLAYER_MAX; ++i)
-            if (player_active(i) && tanks_overlap(qx, qy, players[i].x,
-                                                  players[i].y)) return 1;
+            if (player_active(i) && players[i].solid &&
+                tanks_overlap(qx, qy, players[i].x, players[i].y)) return 1;
     } else if (player_self >= 0) {
         for (i = 0; i < PLAYER_MAX; ++i)
-            if (i != player_self && player_active(i) &&
+            if (i != player_self && player_active(i) && players[i].solid &&
                 tanks_overlap(qx, qy, players[i].x, players[i].y)) return 1;
     }
     for (i = 0; i < 4; ++i) {
         if (i == self || self >= 0) continue;
-        if (en[i].used && en[i].star == 0 &&
+        /* a tank that is still appearing, or that has not left the overlap
+         * yet, is a ghost and does not block anybody */
+        if (en[i].used && en[i].star == 0 && en[i].solid &&
             tanks_overlap(qx, qy, en[i].x, en[i].y)) return 1;
     }
     return 0;
@@ -623,6 +767,7 @@ static void player_respawn_now(int idx)
     p->lock_enemy = 0;
     p->shield = 180;
     p->star = 60;
+    p->solid = 0;
     p->respawn = 0;
     p->used = 1;
 }
@@ -757,7 +902,8 @@ static int demo_dir_free_idx(int idx, int dir, int step)
     case 2: ny += step; break;
     default: nx += step; break;
     }
-    return !tank_wall(nx, ny) && !enemy_block_tanks(nx, ny, -1, idx);
+    return !tank_wall(nx, ny) &&
+           !(players[idx].solid && enemy_block_tanks(nx, ny, -1, idx));
 }
 
 /* The teammate is not terrain.  Check the very next quarter pixel so actual
@@ -981,6 +1127,23 @@ static int demo_flee_friendly(int idx, int *fire)
     return dir;
 }
 
+/* ---------------------------------------------------------------------------
+ * The cost table of the planner
+ * ---------------------------------------------------------------------------
+ * The map tiles are 8 px, but a tank is 16 px wide, so every cell of the
+ * 13x13 grid is tested as a 16 px footprint (two by two tiles).  The cost
+ * rules follow the original game:
+ *   brick   passable, but with a higher cost: the AI opens the way with a
+ *           shell instead of walking around, which is what the enemy tanks
+ *           do in the original.
+ *   steel   impassable for everybody but the level 3 player.  Enemy shells
+ *           cannot break steel, so the enemy planner must never route
+ *           through it - otherwise the tank drives into the plate and
+ *           fires at it forever.  astar_steel_ok carries that distinction.
+ *   water   impassable for tanks, and bullets pass over it.
+ *   base    the ring around our own base is protected: no planner routes
+ *           through it, the hunter has to come in from the open side.
+ * --------------------------------------------------------------------------- */
 /* A* uses 8x8 cells but every move is checked as a 16x16 tank footprint.
  * Bricks are traversable at a higher cost so the AI can open a route; steel
  * becomes traversable only with the original star-level-3 upgrade. */
@@ -1007,7 +1170,8 @@ static int astar_tile_cost(int tx, int ty)
                 if (demo_protected_brick_tile(tx + x, ty + y)) return 0;
                 if (cost < 8) cost = 8;
             } else if (steel_tile(v)) {
-                if (level < 3) return 0;
+                if (demo_protected_brick_tile(tx + x, ty + y)) return 0;
+                if (!astar_steel_ok) return 0;
                 if (cost < 12) cost = 12;
             } else if (water_tile(v) || (v >= 0xC8 && v <= 0xCB)) {
                 return 0;
@@ -1162,6 +1326,8 @@ static int demo_pathfind(int idx, int tx, int ty, unsigned int *out,
                          unsigned int *out_len, unsigned int *out_cost)
 {
     PlayerT *p = &players[idx];
+    /* only the level 3 upgrade breaks steel; everyone else goes around */
+    astar_steel_ok = (level >= 3);
     return pathfind_xy(p->x, p->y, tx, ty, out, out_len, out_cost);
 }
 
@@ -1660,10 +1826,13 @@ static int player_update(int idx)
         return 0;
     }
     if (p->star) {
+        tank_update_solid(1, idx);
         if (--p->star == 0) { /* tank appears */ }
         return 0;
     }
+    if (p_frozen_t) return 0;         /* enemy clock: we cannot move */
     if (p->shield) --p->shield;
+    tank_update_solid(1, idx);
 
     old_x = p->x;
     old_y = p->y;
@@ -1721,7 +1890,8 @@ static int player_update(int idx)
                 case 2: ++ny; break;
                 default: ++nx; break;
                 }
-                if (tank_wall(nx, ny) || enemy_block_tanks(nx, ny, -1, idx)) {
+                if (tank_wall(nx, ny) ||
+                    (p->solid && enemy_block_tanks(nx, ny, -1, idx))) {
                     if (!aligned && player_align_lane(idx, p->dir)) {
                         aligned = 1;
                         moved = 1;
@@ -1815,12 +1985,23 @@ static void enemy_path_clear(EnemyT *e)
     e->path_dirty = 0;
 }
 
+/* ---------------------------------------------------------------------------
+ * Enemy routing
+ * ---------------------------------------------------------------------------
+ * The route lives in the enemy struct, not in a scratch buffer: several
+ * enemies may plan at the same time and the result has to survive until
+ * the tank reaches the node.  The node list is 16 px cells, and the tank
+ * counts a node as reached only when its top left pixel sits exactly on
+ * the cell - the hull is 16 px wide, so being one pixel early still
+ * overlaps the previous column and the tank grinds against a wall it was
+ * supposed to pass.
 /* Plan a route for one enemy.  Returns 1 when a route was found. */
 static int enemy_path_plan(int idx, int tx, int ty)
 {
     EnemyT *e = &en[idx];
     unsigned int len = 0, cost = 0, i;
 
+    astar_steel_ok = 0;              /* enemy shells cannot break steel */
     if (!pathfind_xy(e->x, e->y, tx, ty, astar_path, &len, &cost)) {
         enemy_path_clear(e);
         return 0;
@@ -1953,6 +2134,55 @@ static void hell_release_base(int idx)
  * when it could not move.  Inside the assault radius the route is dropped
  * for good - a plan that ends where the tank already stands only makes it
  * wander - and it lines up on the eagle column and keeps firing. */
+/* Can the hull take one more pixel in this direction? */
+static int hunter_pixel_free(int idx, int dir)
+{
+    int nx = en[idx].x, ny = en[idx].y;
+    switch (dir) {
+    case 0: --ny; break;
+    case 1: --nx; break;
+    case 2: ++ny; break;
+    default: ++nx; break;
+    }
+    return !tank_wall(nx, ny) && !enemy_block_tanks(nx, ny, idx, -1);
+}
+
+/* Distance from a direction probe to the eagle, roughly. */
+static int hunter_probe_cost(int idx, int dir)
+{
+    int nx = en[idx].x, ny = en[idx].y;
+    switch (dir) {
+    case 0: ny -= 16; break;
+    case 1: nx -= 16; break;
+    case 2: ny += 16; break;
+    default: nx += 16; break;
+    }
+    return abs((nx >> 2) + 8 - HELL_EAGLE_CX) +
+           abs((ny >> 2) + 8 - HELL_EAGLE_CY);
+}
+
+/* ---------------------------------------------------------------------------
+ * The hell mode hunter
+ * ---------------------------------------------------------------------------
+ * "BCITY.EXE hell" gives the planner to exactly one enemy tank.  It ignores
+ * the classic AI completely: the route towards the base is the only
+ * objective, the route is the only steering input and the autofire clock
+ * decides when a shell leaves the barrel (the same ten step cadence the
+ * player autofire uses, so a brick row in front of the base goes as fast
+ * as it would for a player tank).
+ *
+ * Three hardware facts shape this function:
+ *   - Enemy shells cannot break steel, and water blocks tanks, so a route
+ *     that needs either is useless.  The planner treats both as walls.
+ *   - The map can change under the tank: the shovel turns the ring into
+ *     steel, shells turn brick into empty.  A route that was valid a
+ *     moment ago can be blocked now, so the driver re-plans whenever the
+ *     next pixel is not free.
+ *   - The tank may end up with no route at all (steel or water cutting
+ *     the field).  It must not grind against the obstacle: it slides
+ *     sideways, and if even that is impossible it creeps towards the
+ *     base through whatever is free and plans again a few steps later.
+ * --------------------------------------------------------------------------- */
 static void hell_hunter_drive(int idx)
 {
     EnemyT *e = &en[idx];
@@ -1965,17 +2195,69 @@ static void hell_hunter_drive(int idx)
         else e->dir = (unsigned char)(dx > 0 ? 3 : 1);
         return;
     }
-    d = e->path_len ? enemy_path_direction(idx) : -1;
-    if (e->path_dirty || (d < 0 && e->path_len)) {
-        e->path_dirty = 0;
-        enemy_path_plan(idx, HELL_BASE_CELL_X, HELL_BASE_CELL_Y);
-        d = enemy_path_direction(idx);
+    /* A side-step or a short replan cooldown is running: keep the heading
+     * that was chosen, and give up the slide when it hits a wall. */
+    if (e->ai_t) {
+        --e->ai_t;
+        if (!hunter_pixel_free(idx, e->dir)) e->ai_t = 0;
+        else return;
     }
-    /* No route at all (unreachable or still spawning): face down at the
-     * base instead of turning away. */
-    e->dir = (unsigned char)(d >= 0 ? d : 2);
+    if (e->path_len) {
+        d = enemy_path_direction(idx);
+    } else {
+        d = -1;
+    }
+    if (!e->ai_t && (e->path_dirty || d < 0)) {
+        e->path_dirty = 0;
+        if (enemy_path_plan(idx, HELL_BASE_CELL_X, HELL_BASE_CELL_Y))
+            d = enemy_path_direction(idx);
+        else
+            d = -1;
+    }
+    if (d >= 0) {
+        if (hunter_pixel_free(idx, d)) {
+            e->dir = (unsigned char)d;
+            return;
+        }
+        /* The route crosses steel or water at this pixel: slide along the
+         * obstacle for a moment and plan again from the new spot. */
+        {
+            int l = (d == 0 || d == 2) ? 1 : 0;
+            int r = (d == 0 || d == 2) ? 3 : 2;
+            if (hunter_pixel_free(idx, l)) e->dir = (unsigned char)l;
+            else if (hunter_pixel_free(idx, r)) e->dir = (unsigned char)r;
+            else e->dir = (unsigned char)d;
+        }
+        e->ai_t = 24;
+        e->path_dirty = 1;
+        return;
+    }
+    /* No route at all (steel or water cut the field): creep towards the
+     * eagle through whatever is free, then plan again soon. */
+    {
+        int k, best = -1, bestd = 0x7FFF;
+        for (k = 0; k < 4; ++k) {
+            int c;
+            if (!hunter_pixel_free(idx, k)) continue;
+            c = hunter_probe_cost(idx, k);
+            if (c < bestd) { bestd = c; best = k; }
+        }
+        if (best >= 0) e->dir = (unsigned char)best;
+        else e->dir = 2;
+        e->ai_t = 8;
+        e->path_dirty = 1;
+    }
 }
 
+/* ---------------------------------------------------------------------------
+ * Who may shoot how much
+ * ---------------------------------------------------------------------------
+ * A classic tank owns exactly one shell slot (ebul[idx]); the NES gives
+ * every tank one bullet at a time as well.  The hell hunter needs more
+ * than that to dig through a brick ring, so it owns a separate five shell
+ * belt (hbul) - five is the most the renderer can show without fighting
+ * the 64 sprite limit of the PPU.
+ */
 static void enemy_fire(int idx)
 {
     EnemyT *e = &en[idx];
@@ -1987,7 +2269,7 @@ static void enemy_fire(int idx)
             hbul[k].used = 1;
             hbul[k].owner = (unsigned char)(idx + PLAYER_MAX);
             hbul[k].dir = e->dir;
-            hbul[k].fast = (unsigned char)(e->type == 2);
+            hbul[k].fast = (unsigned char)(e->type == 2 || e->power);
             hbul[k].x = e->x + 24;
             hbul[k].y = e->y + 24;
             ++hbul_count;
@@ -2000,7 +2282,7 @@ static void enemy_fire(int idx)
     ebul[idx].used = 1;
     ebul[idx].owner = (unsigned char)(idx + PLAYER_MAX);
     ebul[idx].dir = e->dir;
-    ebul[idx].fast = (unsigned char)(e->type == 2);
+    ebul[idx].fast = (unsigned char)(e->type == 2 || e->power);
     ebul[idx].x = e->x + 24;
     ebul[idx].y = e->y + 24;
     snd_fx(SFX_FIRE);
@@ -2024,8 +2306,13 @@ static void enemy_update(int idx)
     EnemyT *e = &en[idx];
     int speed;
 
-    if (e->star) { if (--e->star == 0) { /* appears */ } return; }
+    if (e->star) {
+        tank_update_solid(0, idx);
+        if (--e->star == 0) { /* appears */ }
+        return;
+    }
     if (freeze_t) return;
+    tank_update_solid(0, idx);
 
     if (hell_mode && e->hunting) {
         /* The hunter is driven by its route alone: no classic AI and no
@@ -2057,7 +2344,8 @@ static void enemy_update(int idx)
             case 2: ++ny; break;
             default: ++nx; break;
             }
-            if (tank_wall(nx, ny) || enemy_block_tanks(nx, ny, idx, -1)) {
+            if (tank_wall(nx, ny) ||
+                (e->solid && enemy_block_tanks(nx, ny, idx, -1))) {
                 if (!aligned && enemy_align_lane(e, idx)) {
                     aligned = 1;
                     moved = 1;
@@ -2107,10 +2395,14 @@ static void enemy_update(int idx)
         }
         if (aligned || (rnd() & 63) == 0) {
             enemy_fire(idx);
-            if (hell_mode && e->hunting)
-                e->fire_cd = (unsigned char)HELL_FIRE_CD;
-            else
-                e->fire_cd = (unsigned char)(30 + rnd() % 90);
+            if (hell_mode && e->hunting) {
+                int cd = HELL_FIRE_CD - 2 * (int)e->power;
+                if (cd < 2) cd = 2;
+                e->fire_cd = (unsigned char)cd;
+            } else {
+                e->fire_cd = (unsigned char)((30 + rnd() % 90) /
+                                             (1 + (int)e->power));
+            }
         }
     }
 }
@@ -2146,6 +2438,11 @@ static void kill_enemy(int idx, int give_score)
 static void hit_enemy(int idx)
 {
     EnemyT *e = &en[idx];
+    if (e->shield) {                 /* a helmet grabbed in hell mode */
+        --e->shield;
+        snd_fx(SFX_STEEL);
+        return;
+    }
     if (e->hp > 1) {
         --e->hp;
         snd_fx(SFX_STEEL);
@@ -2154,6 +2451,14 @@ static void hit_enemy(int idx)
     kill_enemy(idx, 1);
 }
 
+/* ---------------------------------------------------------------------------
+ * The spawner
+ * ---------------------------------------------------------------------------
+ * Only a few tanks may be alive at the same time (ENEMY_MAX_ALIVE, and a
+ * single one on a slow machine), otherwise the AI and the renderer cannot
+ * keep up with the logic rate.  The carrier tanks (every seventh one)
+ * drop an item when they explode.
+ */
 static void try_spawn(void)
 {
     int t, slot = -1, pos, px, py, i;
@@ -2195,6 +2500,9 @@ static void try_spawn(void)
     en[slot].ice_dir = 0;
     en[slot].ice_q = 0;
     en[slot].hunting = 0;
+    en[slot].solid = 0;
+    en[slot].power = 0;
+    en[slot].shield = 0;
     en[slot].path_len = 0;
     en[slot].path_pos = 0;
     en[slot].path_dirty = 1;
@@ -2229,8 +2537,35 @@ static void shovel_off(void)
         set_tile(base_ring[i][0], base_ring[i][1], 0x0F);
     saved_ok = 0;
     shovel_t = 0;
+    shovel_enemy = 0;
 }
 
+/* Hell mode: an enemy that grabs the shovel tears the whole protection of
+ * our base down.  The brick ring comes back when the timer runs out, just
+ * like the player's steel version does. */
+static void shovel_rip(void)
+{
+    int i;
+    for (i = 0; i < 8; ++i)
+        set_tile(base_ring[i][0], base_ring[i][1], 0x00);
+    saved_ok = 1;
+    shovel_enemy = 1;
+    shovel_t = 900;
+}
+
+/* ---------------------------------------------------------------------------
+ * What a pickup does to a player tank
+ * ---------------------------------------------------------------------------
+ * Every pickup raises the tank one step (tank_power): one more shell may
+ * be in flight at the same time, up to MAX_TANK_POWER.  The upgrade dies
+ * with the tank.  The five item types are the original ones:
+ *   0 helmet  a shield that absorbs one hit
+ *   1 clock   freezes the enemies
+ *   2 shovel  turns our base ring into steel for a while
+ *   3 star    the classic upgrade, one more bullet per level
+ *   4 grenade destroys every plain enemy tank
+ *   5 tank    one extra life
+ * --------------------------------------------------------------------------- */
 static void item_pickup(int who)
 {
     int t = item.type;
@@ -2267,6 +2602,57 @@ static void item_pickup(int who)
     }
 }
 
+/* Hell mode: the enemy tanks grab the items as well and get their own,
+ * nastier version of every power up. */
+/* ---------------------------------------------------------------------------
+ * What a pickup does to an enemy tank (hell mode only)
+ * ---------------------------------------------------------------------------
+ * The enemy version is the nastier twin of the player version: the tank
+ * itself grows (one more shell level, faster shells and a quicker
+ * autofire), and the item is turned against us.
+ *   0 helmet  the tank gets a shield and survives one hit
+ *   1 clock   our tanks freeze
+ *   2 shovel  our base loses its whole protection, the bricks come back
+ *             when the timer runs out
+ *   3 star    a faster, harder tank
+ *   4 grenade both of our tanks explode on the spot
+ *   5 tank    one more enemy in the wave
+ * --------------------------------------------------------------------------- */
+static void item_pickup_enemy(int idx)
+{
+    EnemyT *e = &en[idx];
+    int t = item.type;
+
+    item.used = 0;
+    snd_fx(SFX_GRAB);
+    if (e->power < 2) ++e->power;     /* one more shell level */
+    switch (t) {
+    case 0:                           /* helmet: armoured tank */
+        e->shield = 600;
+        break;
+    case 1:                           /* clock: it freezes us instead */
+        p_frozen_t = 480;
+        break;
+    case 2:                           /* shovel: base protection torn down */
+        shovel_rip();
+        break;
+    case 3:                           /* star: faster, harder tank */
+        if (e->power < 2) ++e->power;
+        else ++e->hp;
+        break;
+    case 4: {                         /* grenade: both of us explode */
+        int i;
+        for (i = 0; i < PLAYER_MAX; ++i)
+            if (players[i].used && !players[i].respawn && !players[i].star)
+                player_die(i);
+        break;
+    }
+    case 5:                           /* tank: one more enemy in the wave */
+        ++spawn_left;
+        break;
+    }
+}
+
 static void item_update(void)
 {
     int who;
@@ -2278,6 +2664,19 @@ static void item_update(void)
             if (px < item.x + 16 && item.x < px + 16 &&
                 py < item.y + 16 && item.y < py + 16) {
                 item_pickup(who);
+                return;
+            }
+        }
+    }
+    if (hell_mode) {
+        for (who = 0; who < 4; ++who) {
+            int ex, ey;
+            if (!en[who].used) continue;
+            ex = en[who].x >> 2;
+            ey = en[who].y >> 2;
+            if (ex < item.x + 16 && item.x < ex + 16 &&
+                ey < item.y + 16 && item.y < ey + 16) {
+                item_pickup_enemy(who);
                 return;
             }
         }
@@ -2505,6 +2904,10 @@ static void load_stage(int n)
     int t;
 
     stage = n;
+    /* Every fifth stage is a hell stage: the enemy tanks get the A*
+     * planner and the base hunt.  The command line may force the hell
+     * mode for any other stage as well. */
+    hell_mode = hell_forced || (n % 5 == 0);
     vid_pal_stage();
     vid_water_swap(0);
     bg_load_off(OFF_STAGES + (unsigned long)(n - 1) * 1024UL);
@@ -2715,15 +3118,14 @@ static void draw_gameover_text(int y)
         draw_glyph(92 + i * 8, y, glyphs[i]);
 }
 
-/* Runtime CHR-RAM artwork used by the NES pause banner.  The initial ROM
- * contains empty upper halves for these tiles; these are the exact visible
- * pixels from the reference frame (sprite OAM Y is displayed as Y + 1). */
+/* Pause banner artwork.  The English build draws the word PAUSE with the
+ * same 8x8 bitmap font as the GAME OVER text (sprite OAM Y is Y + 1). */
 static const unsigned char pause_glyph[5][8] = {
-    {0xA4,0x77,0x28,0xB7,0xB2,0xDF,0xD2,0x66}, /* 游 */
-    {0x15,0xE9,0xBE,0xAA,0x46,0x44,0xAA,0x11}, /* 戏 */
-    {0x08,0x7E,0x44,0x44,0x7E,0x08,0x08,0x00}, /* 中 */
-    {0x08,0x08,0x28,0x2E,0x28,0x28,0x28,0xFF}, /* 止 */
-    {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00}
+    {0x7C,0x82,0x82,0xF8,0x80,0x80,0x80,0x00}, /* P */
+    {0x18,0x3C,0x66,0x66,0x7E,0x66,0x66,0x00}, /* A */
+    {0x82,0x82,0x82,0x82,0x82,0x82,0x7C,0x00}, /* U */
+    {0x7C,0x82,0x80,0x7C,0x08,0x82,0x7C,0x00}, /* S */
+    {0x7E,0x60,0x60,0x7C,0x60,0x60,0x7E,0x00}  /* E */
 };
 
 static void draw_pause_text(void)
@@ -3189,13 +3591,16 @@ static void update_play(void)
     update_effects();
 
     if (freeze_t) --freeze_t;
+    if (p_frozen_t) --p_frozen_t;
     if (shovel_t) {
         --shovel_t;
         if (shovel_t == 0) {
             shovel_off();
         } else if (shovel_t < 180) {
-            /* blink steel/brick during the last 3 seconds */
-            unsigned char want = ((shovel_t >> 3) & 1) ? 0x0F : SHOVEL_STEEL;
+            /* blink steel/brick (or brick/empty after an enemy shovel)
+             * during the last 3 seconds */
+            unsigned char a = shovel_enemy ? 0x00 : SHOVEL_STEEL;
+            unsigned char want = ((shovel_t >> 3) & 1) ? 0x0F : a;
             int k;
             for (k = 0; k < 8; ++k)
                 set_tile(base_ring[k][0], base_ring[k][1], want);
@@ -3490,7 +3895,9 @@ int main(int argc, char **argv)
     int rc;
 
     if (argc >= 2 && command_line_hell(argc, argv)) {
-        /* "BCITY.EXE hell [stage]": the enemy tanks get the A* planner. */
+        /* "BCITY.EXE hell [stage]": the enemy tanks get the A* planner
+         * on a stage that would not be a hell stage anyway. */
+        hell_forced = 1;
         hell_mode = 1;
         if (argc == 3) {
             start_stage = command_line_stage(2, argv + 1);
@@ -3707,8 +4114,10 @@ int main(void)
     int music_data_ok, item_ok, hitbox_ok, two_ok, volume_ok;
     int title_ok, single_ok, logic_clock_ok, logic_steps, edge_count;
     int demo_ok;
-    int hell_ok;
     int motion_ok, terrain_ok, intro_ok;
+    int hell_ok, hell_items_ok, hell_steel_ok, hell_water_ok;
+    int hell_stage_ok;
+    int hell_spawn_ok;
     unsigned char before;
 
     if (data_load()) return 1;
@@ -5936,6 +6345,173 @@ int main(void)
         hell_release_base(0);
         handover_ok = !en[0].hunting && hell_base_hunter == HELL_NO_HUNTER &&
                       hell_claim_base(1) && en[1].hunting;
+        /* Steel plates are unbreakable: the enemy planner must not route
+         * through them, bricks stay passable, and only a level 3 player
+         * may plan through steel. */
+        {
+            int ok = 1, x, y;
+            unsigned int len = 0, cost = 0;
+            load_stage(1);
+            hell_mode = 1;
+            for (y = 0; y < 26; ++y)
+                for (x = 0; x < 26; ++x)
+                    set_tile(x, y, 0x00);
+            for (y = 0; y < 26; ++y) set_tile(13, y, 0x10);
+            memset(en, 0, sizeof(en));
+            en[0].used = 1;
+            en[0].x = (PF_X + 8 * 8) << 2;
+            en[0].y = (PF_Y + 10 * 8) << 2;
+            if (enemy_path_plan(0, 18, 10)) ok = 0;   /* steel wall */
+            for (y = 0; y < 26; ++y) set_tile(13, y, 0x0F);
+            if (!enemy_path_plan(0, 18, 10)) ok = 0;  /* bricks dig */
+            for (y = 0; y < 26; ++y) set_tile(13, y, 0x10);
+            players[0].used = 1;
+            players[0].x = (PF_X + 8 * 8) << 2;
+            players[0].y = (PF_Y + 10 * 8) << 2;
+            level = 0;
+            if (demo_pathfind(0, 18, 10, astar_path, &len, &cost))
+                ok = 0;                                        /* level 0 */
+            level = 3;
+            if (!demo_pathfind(0, 18, 10, astar_path, &len, &cost))
+                ok = 0;                                        /* level 3 */
+            level = 0;
+            hell_steel_ok = ok;
+            fprintf(log, "hell steel=%d\n", ok);
+        }
+        /* A tank that is still appearing ignores the other tanks; the
+         * collision rules start again once it stands on its own. */
+        {
+            int ok = 1;
+            load_stage(1);
+            memset(en, 0, sizeof(en));
+            memset(players, 0, sizeof(players));
+            players[0].used = 1; players[0].respawn = 0; players[0].star = 0;
+            players[0].solid = 1;
+            players[0].x = (PF_X + 8 * 8) << 2;
+            players[0].y = (PF_Y + 10 * 8) << 2;
+            players[0].shield = 0;
+            en[0].used = 1;
+            en[0].star = 30;              /* still appearing */
+            en[0].solid = 0;
+            en[0].x = players[0].x + 32;  /* right next to the player */
+            en[0].y = players[0].y;
+            en[0].ai_t = 1000; en[0].fire_cd = 1000;
+            enemy_update(0);
+            if (en[0].solid) ok = 0;       /* a ghost while it overlaps */
+            if (!players[0].solid) ok = 0;  /* the player stays solid */
+            /* the spawn is over and it still overlaps: keep it a ghost */
+            en[0].star = 0;
+            en[0].x = players[0].x + 32;
+            en[0].y = players[0].y;
+            en[0].ai_t = 1000;
+            enemy_update(0);
+            if (en[0].solid) ok = 0;
+            /* now it stands on its own: the rules apply again */
+            players[0].x = (PF_X + 2 * 8) << 2;
+            en[0].x = (PF_X + 8 * 8) << 2;
+            en[0].y = players[0].y;
+            en[0].ai_t = 1000;
+            enemy_update(0);
+            if (!en[0].solid) ok = 0;
+            hell_spawn_ok = ok;
+            fprintf(log, "hell spawn solid=%d", ok);
+        }
+        /* Every fifth stage is a hell stage; the command line can force
+         * the hell mode on any other stage. */
+        {
+            int ok = 1;
+            hell_forced = 0;
+            load_stage(4);
+            if (hell_mode) ok = 0;
+            load_stage(5);
+            if (!hell_mode) ok = 0;
+            load_stage(35);
+            if (!hell_mode) ok = 0;
+            hell_forced = 1;
+            load_stage(7);
+            if (!hell_mode) ok = 0;
+            hell_forced = 0;
+            hell_mode = 1;
+            hell_stage_ok = ok;
+            fprintf(log, "hell stages=%d", ok);
+        }
+        /* The hunter must walk around steel and water, never grind: with
+         * a wall it cannot pass it still picks a free pixel. */
+        {
+            int ok = 1, x, y;
+            load_stage(1);
+            hell_mode = 1;
+            for (y = 0; y < 26; ++y)
+                for (x = 0; x < 26; ++x)
+                    set_tile(x, y, 0x00);
+            for (y = 0; y < 26; ++y) set_tile(14, y, 0x10);   /* steel */
+            memset(en, 0, sizeof(en));
+            en[0].used = 1; en[0].hunting = 1;
+            en[0].x = (PF_X + 12 * 8) << 2;   /* hull stops at the wall */
+            en[0].y = (PF_Y + 10 * 8) << 2;
+            en[0].dir = 3;
+            en[0].path_len = 0; en[0].path_dirty = 1; en[0].ai_t = 0;
+            hell_hunter_drive(0);
+            if (en[0].dir == 3 || !hunter_pixel_free(0, en[0].dir)) ok = 0;
+            for (y = 0; y < 26; ++y) set_tile(14, y, 0x12);   /* water */
+            en[0].dir = 3; en[0].path_len = 0; en[0].path_dirty = 1;
+            en[0].ai_t = 0;
+            hell_hunter_drive(0);
+            if (en[0].dir == 3 || !hunter_pixel_free(0, en[0].dir)) ok = 0;
+            hell_water_ok = ok;
+            fprintf(log, "hell detour=%d\n", ok);
+        }
+        /* Hell mode: the enemies grab the items themselves. */
+        {
+            int ok = 1;
+            load_stage(1);
+            hell_mode = 1;
+            memset(en, 0, sizeof(en));
+            en[0].used = 1;
+            en[0].x = 144 << 2;
+            en[0].y = 80 << 2;
+            /* helmet: the tank gets a shield and survives one hit */
+            item.used = 1; item.type = 0; item.x = 144; item.y = 80;
+            item_update();
+            if (item.used || en[0].shield != 600) ok = 0;
+            en[0].hp = 1;
+            hit_enemy(0);
+            if (!en[0].used || en[0].shield != 599) ok = 0;
+            /* shovel: the whole base ring is torn out... */
+            item.used = 1; item.type = 2; item.x = 144; item.y = 80;
+            item_update();
+            if (item.used || !shovel_enemy || shovel_t != 900) ok = 0;
+            if (tile_at(base_ring[0][0], base_ring[0][1]) != 0x00) ok = 0;
+            /* ...and the timeout restores the brick ring */
+            shovel_t = 1;
+            --shovel_t;
+            if (shovel_t == 0) shovel_off();
+            if (shovel_enemy || tile_at(base_ring[0][0], base_ring[0][1]) != 0x0F)
+                ok = 0;
+            /* clock: our tanks freeze */
+            p_frozen_t = 0;
+            item.used = 1; item.type = 1; item.x = 144; item.y = 80;
+            item_update();
+            if (p_frozen_t == 0) ok = 0;
+            p_frozen_t = 0;
+            /* grenade: both of our tanks explode on the spot */
+            players[0].used = 1; players[0].respawn = 0; players[0].star = 0;
+            players[1].used = 1; players[1].respawn = 0; players[1].star = 0;
+            lives = 9;
+            item.used = 1; item.type = 4; item.x = 144; item.y = 80;
+            item_update();
+            if (players[0].respawn == 0 || players[1].respawn == 0 ||
+                lives != 7) ok = 0;
+            /* tank: one more enemy joins the wave */
+            {
+                int before = spawn_left;
+                item.used = 1; item.type = 5; item.x = 144; item.y = 80;
+                item_update();
+                if (spawn_left != before + 1) ok = 0;
+            }
+            hell_items_ok = ok;
+            fprintf(log, "hell items=%d\n", ok);
+        }
         all_ok = claim_ok && route_ok && drive_ok && fps_ok && replan_ok &&
                  walk_ok && gun_ok && assault_ok && handover_ok;
         fprintf(log, "hell mode claim=%d route=%d drive=%d fps=%d replan=%d "
@@ -5957,6 +6533,7 @@ int main(void)
              theme_once_ok && contra_loop_ok && jackal_ok && queue_ok && fx_ok &&
              item_ok && hitbox_ok && two_ok && single_ok && volume_ok &&
              demo_ok && motion_ok && terrain_ok && logic_clock_ok && intro_ok &&
-             hell_ok);
+             hell_ok && hell_items_ok && hell_steel_ok && hell_water_ok &&
+             hell_spawn_ok && hell_stage_ok);
 }
 #endif

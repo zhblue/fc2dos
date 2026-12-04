@@ -1,14 +1,20 @@
-/* MUSIC.C - compact OPL2/OPL3 music playback
+/* MUSIC.C - the theme player: streams a track from MUSIC.BIN
  *
- * MUSIC.BIN format (little endian):
- *   char[4] "BGM1", u16 track count, u16 reserved
- *   per track: u32 frame count, then frames of u16 write count + register data
- *
- * Tracks 0..2 are one-shot Battle City jingles.  Tracks 3..9 are looping
- * Contra stage themes and tracks 10..15 are looping Jackal stage/boss themes.
- * Only the track index is scanned at startup.  A track is read into one of
- * two buffers when selected, so the 273 KB music file never has to fit in
- * conventional memory.  The interrupt player never performs disk I/O.
+ * ===========================================================================
+ * Why the music is streamed instead of played from a buffer
+ * ===========================================================================
+ *  - A whole track does not fit into the 64 KiB of a DOS segment, and the
+ *    conventional memory is already busy with the frame buffer, the
+ *    background copy and the map.  The track data therefore stays on
+ *    disk / in XMS and is read in small blocks while the music plays.
+ *  - The player is driven from the 60 Hz timer interrupt (see TIMER.C).
+ *    The interrupt only advances a byte counter; the actual I/O happens
+ *    in the main loop, because the OPL writes must not be interrupted.
+ *  - The tracker format is a fixed record size, so seeking to a track or
+ *    a loop point is a division, not a scan.
+ *  - The 8088 is slow: the mixer writes the OPL registers with the
+ *    shortest possible delay, and the number of voices is limited so a
+ *    386SX is not required for smooth playback.
  */
 #include "bc.h"
 #include <fcntl.h>

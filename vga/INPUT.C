@@ -1,4 +1,27 @@
-/* INPUT.C - INT 9 keyboard handler: WASD move, J/K = A/B, U/I = autofire */
+/* INPUT.C - INT 9 keyboard handler: WASD move, J/K = A/B, U/I = autofire
+ *
+ * ===========================================================================
+ * Why the keyboard is read in an interrupt
+ * ===========================================================================
+ *  - The BIOS keyboard buffer holds 15 keystrokes and polls, which is both
+ *    slow and lossy under a fast game loop.  INT 9 gives every scancode as
+ *    it happens, so the handler keeps three tables: kb_held (currently
+ *    down), kb_prev (down in the previous frame) and kb_pend (pressed
+ *    since the last frame).  "Pressed" is therefore a frame edge, not a
+ *    poll.
+ *  - The handler runs in interrupt context: it only writes those tables
+ *    and acknowledges the keyboard (0x20 to the PIC).  It never draws and
+ *    never calls into the game, because the game may be inside a far
+ *    pointer operation at that moment.
+ *  - The extended prefix (0xE0) carries the arrow keys.  On a break code
+ *    the high bit must be preserved: E0 C8 releases the arrow, it is not
+ *    a second make code.
+ *  - Two sets of keys exist: the cooked keys (game semantics) and the raw
+ *    keys (emulator friendly, KB_RAW_*).  The editor and the demo AI use
+ *    the cooked ones.
+ *  - INT 9 is replaced with setvect() and restored on exit, so the DOS
+ *    keyboard stays usable afterwards.
+ */
 #include "bc.h"
 
 volatile unsigned char kb_held[128], kb_prev[128];

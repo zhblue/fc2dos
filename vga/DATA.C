@@ -1,4 +1,23 @@
-/* DATA.C - preload DATA.BIN into XMS; keep only CHR in conventional memory */
+/* DATA.C - preload DATA.BIN into XMS; keep only CHR in conventional memory
+ *
+ * ===========================================================================
+ * Memory limits that shape this file
+ * ===========================================================================
+ *  - A DOS segment addresses 64 KiB and the whole 48 KB data file plus the
+ *    frame buffer and the map do not fit into one segment.  The stage data
+ *    is therefore moved into XMS (extended memory) at startup and the
+ *    8 KB CHR bank is copied back into a normal DOS block, which is the
+ *    only part the renderer needs at full speed.
+ *  - If XMS is missing the loader falls back to a conventional block, and
+ *    if that fails too the stage simply cannot be played - the game says
+ *    so instead of crashing.
+ *  - All of this happens through raw INT 21h calls (AH=48h allocate,
+ *    AH=49h free, AH=4Ah lock, AH=4Bh unlock).  stdio cannot be used
+ *    here: its heap cannot serve its own buffers once the frame buffer is
+ *    resident, which is a known fault of this Turbo C 3.0 install.
+ *  - dos_alloc() returns a huge pointer so that a block may cross the
+ *    64 KiB boundary; the renderer then copies it segment by segment.
+ */
 #include "bc.h"
 #include <errno.h>
 

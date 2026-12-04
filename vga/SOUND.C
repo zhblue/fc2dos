@@ -1,14 +1,22 @@
-/* SOUND.C - OPL2 (YM3812) / OPL3 (YMF262) sound effects at port 0x388
+/* SOUND.C - OPL2 sound effects and the PC speaker fallback
  *
- * Channels 0..5 use the same two-operator register layout on OPL2 and OPL3:
- * channels 0..2 use offsets 0..5, channels 3..5 use offsets 8..13.
- * Native OPL2 therefore needs no register translation for the music or SFX
- * streams; only OPL3 waveform-select registers are skipped.
- * Music uses channels 3..5; sound effects use channels 0..2.
- *
- * Register writes go through a single-producer/single-consumer ring buffer.
- * The PIT interrupt advances the sequencers and drains the buffer, keeping
- * notes and BGM running even while the main loop is busy.
+ * ===========================================================================
+ * Sound hardware and its limits
+ * ===========================================================================
+ *  - The OPL2 is programmed through the ports 0x388/0x389.  It is an old
+ *    chip: the register select and the data write have to be separated by
+ *    an I/O access delay on a real ISA bus, which is why the writes go
+ *    through small outportb() sequences instead of a single write.
+ *  - There are 9 channels and 18 operators, so a sound effect is a fixed
+ *    set of voices; the tables below never exceed the chip's capacity and
+ *    the mixer respects it.
+ *  - A machine without an OPL card (the HP 200lx this port was tested on)
+ *    must still work: the effects fall back to the PC speaker, and the
+ *    background music is simply skipped.
+ *  - The music itself lives in MUSIC.C and is streamed from the sound
+ *    module's own timer tick, so the interrupt handler stays small.
+ *  - Every write to the sound chip happens with the interrupts in a known
+ *    state; the game loop never calls the chip from an interrupt.
  */
 #include "bc.h"
 
